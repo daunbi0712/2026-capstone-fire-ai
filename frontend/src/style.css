@@ -1,0 +1,3 @@
+body{font:15px system-ui,sans-serif;margin:24px;color:#222}main{max-width:1100px;margin:auto}section{border:1px solid #ccc;padding:16px;margin:14px 0}button,input,select,textarea{font:inherit;padding:6px;margin:4px}button{cursor:pointer}video{max-width:100%;display:block}svg{display:block;max-width:100%;border:1px solid #aaa;touch-action:none}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ddd;padding:7px;text-align:left}small{color:#666}.error{color:#b00}pre{white-space:pre-wrap;overflow-wrap:anywhere}
+
+.video-overlay{position:relative;width:800px;max-width:100%}.video-overlay video{width:100%;height:auto}.smoke-overlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;border:0}.smoke-times{max-height:180px;overflow:auto}

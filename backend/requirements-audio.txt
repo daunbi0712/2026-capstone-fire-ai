@@ -1,0 +1,5 @@
+-r requirements.txt
+numpy>=1.26,<3
+faster-whisper>=1.1,<2
+# Optional environment sound classifier (FIRE_SOUND_CLASSIFIER=1):
+# pip install transformers torch
