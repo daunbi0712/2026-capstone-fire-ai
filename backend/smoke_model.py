@@ -1,9 +1,12 @@
-"""CPU smoke segmentation adapted from the supplied smoke_infer.py."""
+"""Smoke segmentation (YOLO-seg). Stores every region down to RAW_CONF_FLOOR with its own
+area; confidence/area/ROI rules are applied afterwards in fusion.py."""
 import os
 import threading
 from pathlib import Path
 
 import numpy as np
+
+from fusion import RAW_CONF_FLOOR
 
 
 class SmokeDetector:
@@ -48,32 +51,28 @@ class SmokeDetector:
                     if not ok:
                         raise ValueError('영상 프레임을 읽을 수 없습니다')
                     h, w = frame.shape[:2]
-                    result = self.model.predict(frame, conf=0.25, imgsz=640, device='cpu', verbose=False, classes=ids)[0]
-                    mask = np.zeros((h, w), dtype=np.uint8)
+                    result = self.model.predict(frame, conf=RAW_CONF_FLOOR, imgsz=640, device='cpu',
+                                                verbose=False, classes=ids)[0]
                     regions = []
                     if result.masks is not None and result.boxes is not None:
-                        for confidence, cls, poly in zip(result.boxes.conf.cpu().numpy(), result.boxes.cls.cpu().numpy(), result.masks.xy):
+                        for conf, cls, poly in zip(result.boxes.conf.cpu().numpy(), result.boxes.cls.cpu().numpy(),
+                                                   result.masks.xy):
                             if int(cls) not in ids or len(poly) < 3:
                                 continue
-                            cv2.fillPoly(mask, [poly.astype(np.int32)], 1)
+                            area = float(cv2.contourArea(poly.astype(np.float32))) / float(w * h) * 100.0
                             simplified = cv2.approxPolyDP(poly.astype(np.float32), 2.0, True).reshape(-1, 2)
                             if len(simplified) < 3:
                                 simplified = poly
-                            regions.append({'confidence': float(confidence), 'polygon': [
-                                {'x': float(np.clip(x/w, 0, 1)), 'y': float(np.clip(y/h, 0, 1))} for x, y in simplified]})
-                    ratio = float(mask.mean() * 100)
-                    frames.append({'time_seconds': index/fps, 'smoke_ratio_pct': ratio,
-                                   'detected': ratio >= 1.0, 'regions': regions})
+                            regions.append({'c': round(float(conf), 4), 'area_pct': round(area, 4), 'polygon': [
+                                {'x': round(float(np.clip(x / w, 0, 1)), 4), 'y': round(float(np.clip(y / h, 0, 1)), 4)}
+                                for x, y in simplified]})
+                    frames.append({'t': round(index / fps, 3), 'regions': regions})
                     index += 1
             finally:
                 cap.release()
             if not frames:
                 raise ValueError('분석할 프레임이 없습니다')
-            positive = [f for f in frames if f['detected']]
-            return {'detected': bool(positive), 'frames_processed': len(frames),
-                    'sample_interval_seconds': stride/fps, 'confidence_threshold': 0.25,
-                    'area_threshold_pct': 1.0, 'max_smoke_ratio_pct': max(f['smoke_ratio_pct'] for f in frames),
-                    'first_smoke_sec': positive[0]['time_seconds'] if positive else None, 'frames': frames}
+            return {'interval': stride / fps, 'frames': frames}
 
 
 smoke_detector = SmokeDetector()

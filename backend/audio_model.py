@@ -7,6 +7,7 @@ import os
 import threading
 import numpy as np
 
+
 class AudioDetector:
     def __init__(self):
         self._whisper = None
@@ -57,5 +58,59 @@ class AudioDetector:
                     any(k in r['label'].lower() for k in keywords)
                 ]
             return {'transcript': transcript, 'sound_events': sound_events}
+
+
+def extract_audio(path):
+    """Decode a video's audio track to 16 kHz mono float32, or None when there is no track."""
+    import av
+    with av.open(str(path)) as container:
+        stream = next((s for s in container.streams if s.type == 'audio'), None)
+        if stream is None:
+            return None
+        resampler = av.AudioResampler(format='s16', layout='mono', rate=16000)
+        parts = []
+
+        def take(frames):
+            if frames is None:
+                return
+            if not isinstance(frames, (list, tuple)):
+                frames = [frames]
+            for fr in frames:
+                parts.append(fr.to_ndarray().reshape(-1))
+
+        for packet in container.demux(stream):
+            for frame in packet.decode():
+                take(resampler.resample(frame))
+        take(resampler.resample(None))
+    if not parts:
+        return None
+    data = np.concatenate(parts).astype(np.float32) / 32768.0
+    return data[:16000 * 900]
+
+
+def analyze_video_audio(path, noise_comp=True, chunk_seconds=8):
+    """Speech/keyword pass over a video's audio track in fixed windows."""
+    samples = extract_audio(path)
+    if samples is None or len(samples) == 0:
+        return {'has_audio': False, 'rms': 0.0, 'chunk_seconds': chunk_seconds, 'chunks': []}
+    rate, size = 16000, int(chunk_seconds * 16000)
+    chunks = []
+    for start in range(0, len(samples), size):
+        part = samples[start:start + size]
+        rms = float(np.sqrt(np.mean(part ** 2))) if len(part) else 0.0
+        item = {'start': start / rate, 'end': min(len(samples), start + size) / rate, 'rms': round(rms, 5),
+                'transcript': '', 'sound_events': []}
+        if rms >= 0.002 and len(part) >= rate // 2:
+            work = part
+            if noise_comp and rms > 1e-4:
+                # background-noise compensation: bring quiet or loud clips to a common level
+                work = np.clip(part * min(20.0, 0.05 / rms), -1.0, 1.0)
+            out = detector.analyze(work, rate)
+            item['transcript'] = out['transcript']
+            item['sound_events'] = out['sound_events']
+        chunks.append(item)
+    return {'has_audio': True, 'rms': round(float(np.sqrt(np.mean(samples ** 2))), 5),
+            'chunk_seconds': chunk_seconds, 'chunks': chunks}
+
 
 detector = AudioDetector()

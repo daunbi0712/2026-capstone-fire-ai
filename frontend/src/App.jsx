@@ -1,25 +1,126 @@
-import AudioInference from './AudioInference.jsx';
-import React,{useEffect,useRef,useState} from 'react';
-async function api(p,o={}){const r=await fetch('/api'+p,o);if(!r.ok)throw Error(await r.text());return r.status===204?null:r.json()}
-const j=(method,data)=>({method,headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
-function Video({onSaved}){
-const [videos,V]=useState([]),[id,I]=useState(''),[anns,A]=useState([]),[kind,K]=useState('fire'),[time,T]=useState(0),[points,P]=useState([]),[drag,D]=useState(null),[error,E]=useState('');
-const [busy,B]=useState(false),[smoke,S]=useState(null);const videoRef=useRef(null);
-async function analyze(videoId){B(true);E('');try{const result=await api(`/videos/${videoId}/smoke`,{method:'POST'});S(result);onSaved()}catch(e){E(e.message)}finally{B(false)}}
-useEffect(()=>{let active=true;S(null);T(0);P([]);D(null);if(id)api(`/videos/${id}/smoke`).then(r=>{if(active)S(r)}).catch(e=>{if(active)E(e.message)});return()=>{active=false}},[id]);
-const currentFrame=smoke?.video_id===id?smoke.frames.find(f=>time>=f.time_seconds&&time<f.time_seconds+smoke.sample_interval_seconds):null;
-const refresh=()=>api('/videos').then(V);useEffect(()=>{refresh().catch(e=>E(e.message))},[]);useEffect(()=>{if(id)api(`/videos/${id}/annotations`).then(A).catch(e=>E(e.message))},[id]);
-const coord=e=>{const b=e.currentTarget.getBoundingClientRect();return{x:Math.max(0,Math.min(1,(e.clientX-b.left)/b.width)),y:Math.max(0,Math.min(1,(e.clientY-b.top)/b.height))}};
-async function save(shape){try{await api(`/videos/${id}/annotations`,j('POST',{kind,time_seconds:time,shape}));A(await api(`/videos/${id}/annotations`));P([]);D(null)}catch(e){E(e.message)}}
-const selected=videos.find(v=>v.id===id);return <section><h2>불꽃·연기 영상 처리</h2><p>영상을 업로드하면 연기 AI가 자동 분석합니다. 약 0.5초 간격으로 검사하며, 분석 완료 후 연기 영역을 영상에 표시합니다.</p><input disabled={busy} type="file" accept="video/mp4,video/webm,video/ogg" onChange={async e=>{const f=e.target.files[0];if(!f)return;B(true);E('');S(null);try{const fd=new FormData();fd.append('file',f);const v=await api('/videos',{method:'POST',body:fd});await refresh();I(v.id);await analyze(v.id)}catch(x){E(x.message)}finally{B(false);e.target.value=''}}}/><select disabled={busy} value={id} onChange={e=>I(e.target.value)}><option value="">영상 선택</option>{videos.map(v=><option key={v.id} value={v.id}>{v.name}</option>)}</select>
-{busy&&<p role="status">영상 업로드 / 연기 분석 중입니다. CPU 분석은 영상 길이에 따라 시간이 걸릴 수 있습니다.</p>}
-{selected&&<><button disabled={busy} onClick={()=>analyze(id)}>연기 다시 분석</button>
-{smoke?.video_id===id&&<p>연기 {smoke.detected?'감지':'미감지'} · 최대 면적 {smoke.max_smoke_ratio_pct.toFixed(2)}% · 분석 {smoke.frames_processed}프레임{smoke.first_smoke_sec!==null&&` · 첫 감지 ${smoke.first_smoke_sec.toFixed(1)}초`}</p>}
-<div className="video-overlay"><video ref={videoRef} width="800" controls src={selected.url} onTimeUpdate={e=>T(e.currentTarget.currentTime)} onSeeked={e=>T(e.currentTarget.currentTime)}/><svg className="smoke-overlay" viewBox="0 0 100 100" preserveAspectRatio="none" aria-label="AI 연기 감지 영역">{currentFrame?.regions.map((r,i)=><polygon key={i} points={r.polygon.map(p=>`${p.x*100},${p.y*100}`).join(' ')} fill="#ff880055" stroke="#ff8800" strokeWidth="0.3"/>)}</svg></div>
-{smoke?.video_id===id&&<details><summary>연기 감지 시각 보기</summary><div className="smoke-times">{smoke.frames.filter(f=>f.detected).map(f=><button key={f.time_seconds} onClick={()=>{videoRef.current.currentTime=f.time_seconds;T(f.time_seconds)}}>{f.time_seconds.toFixed(1)}초 ({f.smoke_ratio_pct.toFixed(1)}%)</button>)}</div></details>}<p>현재 위치 {time.toFixed(1)}초 / <select value={kind} onChange={e=>{K(e.target.value);P([])}}><option value="fire">불꽃 박스</option><option value="smoke">연기 다각형</option></select></p><p>아래 작업판에서 불꽃은 드래그, 연기는 점 3개 이상 클릭 후 저장합니다. 저장한 표시는 해당 시각(±0.5초)에 보입니다.</p><svg width="800" viewBox="0 0 800 450" onPointerDown={e=>{if(kind==='fire'){e.currentTarget.setPointerCapture(e.pointerId);D({start:coord(e),end:coord(e)})}else P(v=>[...v,coord(e)])}} onPointerMove={e=>{if(drag)D(v=>({...v,end:coord(e)}))}} onPointerUp={e=>{if(kind==='fire'&&drag){const a=drag.start,b=coord(e);const box={x:Math.min(a.x,b.x),y:Math.min(a.y,b.y),width:Math.abs(a.x-b.x),height:Math.abs(a.y-b.y)};if(box.width>.005&&box.height>.005)save({box});else D(null)}}}>
-{anns.filter(a=>Math.abs(a.time_seconds-time)<.5).map(a=>a.kind==='fire'?<rect key={a.id} x={a.shape.box.x*800} y={a.shape.box.y*450} width={a.shape.box.width*800} height={a.shape.box.height*450} fill="none" stroke="red" strokeWidth="3"/>:<polygon key={a.id} points={a.shape.polygon.map(p=>`${p.x*800},${p.y*450}`).join(' ')} fill="#7777ff55" stroke="blue" strokeWidth="3"/>)}
-{drag&&<rect x={Math.min(drag.start.x,drag.end.x)*800} y={Math.min(drag.start.y,drag.end.y)*450} width={Math.abs(drag.start.x-drag.end.x)*800} height={Math.abs(drag.start.y-drag.end.y)*450} fill="none" stroke="red"/>}{points.map((p,i)=><circle key={i} cx={p.x*800} cy={p.y*450} r="5" fill="blue"/>)}
-</svg><button disabled={kind!=='smoke'||points.length<3} onClick={()=>save({polygon:points})}>연기 영역 저장</button><button onClick={()=>P([])}>점 초기화</button><ul>{anns.map(a=><li key={a.id}>{a.time_seconds.toFixed(1)}초 {a.kind}<button onClick={async()=>{await api('/annotations/'+a.id,{method:'DELETE'});A(await api(`/videos/${id}/annotations`))}}>삭제</button></li>)}</ul></>}{error&&<p className="error">{error}</p>}</section>}
-function Audio(){const [words,W]=useState([]),[logs,L]=useState([]),[word,S]=useState(''),[level,Q]=useState('medium'),[text,T]=useState('불이야! 도와줘!'),[sound,B]=useState('speech'),[error,E]=useState('');const reload=async()=>{W(await api('/keywords'));L(await api('/audio-logs'))};useEffect(()=>{reload().catch(e=>E(e.message))},[]);return <section><h2>음향 단어 관리 / 매칭 / 로그 DB</h2><input placeholder="위험 단어" value={word} onChange={e=>S(e.target.value)}/><select value={level} onChange={e=>Q(e.target.value)}><option value="low">낮음</option><option value="medium">중간</option><option value="high">높음</option></select><button onClick={async()=>{try{await api('/keywords',j('POST',{word,severity:level}));S('');await reload()}catch(e){E(e.message)}}}>추가</button><ul>{words.map(w=><li key={w.id}>{w.word}<select value={w.severity} onChange={async e=>{await api('/keywords/'+w.id,j('PATCH',{word:w.word,severity:e.target.value}));await reload()}}><option value="low">낮음</option><option value="medium">중간</option><option value="high">높음</option></select><button onClick={async()=>{await api('/keywords/'+w.id,{method:'DELETE'});await reload()}}>삭제</button></li>)}</ul><textarea rows="3" cols="55" value={text} onChange={e=>T(e.target.value)}/><select value={sound} onChange={e=>B(e.target.value)}><option value="speech">말소리</option><option value="scream">비명</option><option value="explosion">폭발음</option><option value="other">기타</option></select><button onClick={async()=>{try{await api('/audio-logs',j('POST',{camera_id:'CCTV-001',transcript:text,sound_type:sound}));await reload()}catch(e){E(e.message)}}}>단어 매칭 및 DB 저장</button><table><thead><tr><th>시각</th><th>문장</th><th>매칭 단어(위험도)</th></tr></thead><tbody>{logs.map(l=><tr key={l.id}><td>{l.created_at}</td><td>{l.transcript||l.sound_type}</td><td>{l.matches.map(w=>`${w.word}(${w.severity})`).join(', ')||'없음'}</td></tr>)}</tbody></table>{error&&<p className="error">{error}</p>}</section>}
-function Combined(){const [items,I]=useState([]),[camera,C]=useState('CCTV-001'),[f,F]=useState(false),[s,S]=useState(false),[a,A]=useState(false),[error,E]=useState('');const reload=()=>api('/detections').then(I);useEffect(()=>{reload().catch(e=>E(e.message))},[]);return <section><h2>불꽃·연기·음향 결과 통합</h2><p>세 파트의 감지 여부를 한 건으로 저장합니다. 경보 단계 판단은 범위에서 제외했습니다.</p><input value={camera} onChange={e=>C(e.target.value)}/><label><input type="checkbox" checked={f} onChange={e=>F(e.target.checked)}/>불꽃</label><label><input type="checkbox" checked={s} onChange={e=>S(e.target.checked)}/>연기</label><label><input type="checkbox" checked={a} onChange={e=>A(e.target.checked)}/>음향</label><button onClick={async()=>{try{await api('/detections',j('POST',{camera_id:camera,fire:{detected:f},smoke:{detected:s},audio:{detected:a}}));await reload()}catch(e){E(e.message)}}}>통합 결과 저장</button><table><thead><tr><th>시각</th><th>카메라</th><th>불꽃</th><th>연기</th><th>음향</th></tr></thead><tbody>{items.map(d=><tr key={d.id}><td>{d.created_at}</td><td>{d.camera_id}</td><td>{d.fire?.detected?'감지':'미감지'}</td><td>{d.smoke?.detected?'감지':'미감지'}</td><td>{d.audio?.detected?'감지':'미감지'}</td></tr>)}</tbody></table>{error&&<p className="error">{error}</p>}</section>}
-export default function App(){const [audioRefresh,refreshAudio]=useState(0);return <main><h1>CCTV AI 화재 감지 MVP (기능 검증)</h1><p>React + FastAPI + SQLite · 음향 Whisper 모델 연동 · 연기 YOLO 모델 연동 · 불꽃 모델 미연결 · 최소 스타일</p><Video onSaved={()=>refreshAudio(v=>v+1)}/><AudioInference onSaved={()=>refreshAudio(v=>v+1)}/><Audio key={audioRefresh}/><Combined key={audioRefresh}/></main>}
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {api, send, useLive} from './api.js';
+import {maxLevel, sampleAt} from './lib.js';
+import TopBar from './components/TopBar.jsx';
+import DetectionPanel from './components/DetectionPanel.jsx';
+import LivePanel from './components/LivePanel.jsx';
+import EdgePanel from './components/EdgePanel.jsx';
+import AudioLogPanel from './components/AudioLogPanel.jsx';
+import EventLogPanel from './components/EventLogPanel.jsx';
+import KeywordsTab from './components/KeywordsTab.jsx';
+import SettingsTab from './components/SettingsTab.jsx';
+
+export default function App() {
+  const [tab, setTab] = useState('wall');
+  const [cameras, setCameras] = useState([]);
+  const [states, setStates] = useState({});
+  const [events, setEvents] = useState([]);
+  const [settings, setSettings] = useState(null);
+  const [keywords, setKeywords] = useState([]);
+  const [logs, setLogs] = useState([]);
+  const [system, setSystem] = useState(null);
+  const [selId, setSelId] = useState(null);
+  const [layout, setLayout] = useState('1');
+  const [times, setTimes] = useState({});
+  const [playing, setPlaying] = useState(false);
+  const [req, setReq] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [toast, setToast] = useState(null);
+  const nonce = useRef(0);
+
+  const notify = useCallback((msg, err = false) => {
+    setToast({msg, err});
+    setTimeout(() => setToast(null), err ? 5000 : 2200);
+  }, []);
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [cams, evs, set, kws, lg] = await Promise.all([
+        api('/cameras'), api('/events'), api('/settings'), api('/keywords'), api('/audio-logs')]);
+      setCameras(cams); setEvents(evs); setSettings(set); setKeywords(kws); setLogs(lg);
+      const entries = await Promise.all(cams.filter(c => c.analyzed).map(async c => [c.id, await api(`/cameras/${c.id}/state`)]));
+      setStates(Object.fromEntries(entries));
+      setSelId(cur => (cams.some(c => c.id === cur) ? cur : cams[0] ? cams[0].id : null));
+    } catch (e) { notify(e.message, true); }
+  }, [notify]);
+
+  useEffect(() => { loadAll(); }, [loadAll]);
+  useLive(msg => { if (msg.type === 'refresh') loadAll(); });
+  useEffect(() => {
+    const tick = () => api('/system').then(setSystem).catch(() => {});
+    tick();
+    const t = setInterval(tick, 6000);
+    return () => clearInterval(t);
+  }, []);
+  // fallback while a job runs (e.g. WebSocket blocked by a proxy)
+  const anyRunning = cameras.some(c => c.job.running);
+  useEffect(() => {
+    if (!anyRunning) return;
+    const t = setInterval(loadAll, 4000);
+    return () => clearInterval(t);
+  }, [anyRunning, loadAll]);
+
+  const onTime = useCallback((id, t) => setTimes(p => (Math.abs((p[id] ?? -1) - t) < 0.05 ? p : {...p, [id]: t})), []);
+  const onPlayState = useCallback((id, on) => { if (id === selId) setPlaying(on); }, [selId]);
+  const select = id => { setSelId(id); };
+
+  const visible = layout === '4' ? cameras.slice(0, 4) : cameras.filter(c => c.id === selId);
+  const nowOf = c => (states[c.id] ? sampleAt(states[c.id], times[c.id] || 0) : null);
+  const level = maxLevel(visible.map(c => (nowOf(c) || {level: 'normal'}).level));
+  const risk = Math.max(0, ...visible.map(c => (nowOf(c) || {risk: 0}).risk));
+  const unconfirmed = events.filter(e => e.status === 'unconfirmed').length;
+  const online = cameras.filter(c => c.online).length;
+  const sel = cameras.find(c => c.id === selId);
+
+  const upload = async file => {
+    setBusy(true);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      const cam = await api('/cameras', {method: 'POST', body: fd});
+      await loadAll();
+      setSelId(cam.id);
+      notify('영상을 추가했습니다. 분석을 시작합니다');
+    } catch (e) { notify(e.message, true); } finally { setBusy(false); }
+  };
+  const analyze = async id => {
+    try { await api(`/cameras/${id}/analyze`, {method: 'POST'}); await loadAll(); } catch (e) { notify(e.message, true); }
+  };
+  const playRange = (id, start, end) => {
+    setLayout('1'); setSelId(id); setPlaying(true);
+    setReq({id, start, end, nonce: ++nonce.current});
+  };
+  const review = async (ev, status) => {
+    try {
+      await api(`/events/${ev.id}`, send('PATCH', {status}));
+      setEvents(list => list.map(x => (x.id === ev.id ? {...x, status, retrain: status === 'false_positive'} : x)));
+      if (status === 'false_positive') notify('오탐으로 표시하고 재학습 데이터로 저장했습니다');
+    } catch (e) { notify(e.message, true); }
+  };
+  const place = async (id, pos) => {
+    try { await api('/settings', send('PUT', {plan: {...settings.plan, [id]: pos}})); await loadAll(); } catch (e) { notify(e.message, true); }
+  };
+
+  const selTime = sel ? times[sel.id] || 0 : 0;
+  const view = useMemo(() => tab, [tab]);
+
+  return (
+    <div className="app">
+      <TopBar tab={view} setTab={setTab} level={level} risk={risk} unconfirmed={unconfirmed} online={online} total={cameras.length} />
+      {tab === 'wall' && (
+        <main className="wall">
+          <DetectionPanel cam={sel} state={sel && states[sel.id]} t={selTime} settings={settings} />
+          <LivePanel cameras={cameras} states={states} selId={selId} onSelect={select} layout={layout} setLayout={setLayout}
+            times={times} onTime={onTime} playing={playing} setPlaying={setPlaying} onPlayState={onPlayState} req={req}
+            settings={settings} events={events} onUpload={upload} busy={busy} onAnalyze={analyze} />
+          <EdgePanel cameras={cameras} system={system} selId={selId} onSelect={select} onPlace={place} />
+          <AudioLogPanel logs={logs} keywords={keywords} times={times} onListen={(id, s, e) => playRange(id, s, e)} />
+          <EventLogPanel events={events} onReview={review} onClip={ev => playRange(ev.camera_id, ev.clip.start, ev.clip.end)} />
+        </main>
+      )}
+      {tab === 'words' && <KeywordsTab keywords={keywords} reload={loadAll} notify={notify} />}
+      {tab === 'settings' && <SettingsTab settings={settings} cameras={cameras} reload={loadAll} notify={notify} />}
+      {toast && <div className={`toast ${toast.err ? 'err' : ''}`} role="status">{toast.msg}</div>}
+    </div>
+  );
+}
