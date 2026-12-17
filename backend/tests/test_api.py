@@ -63,6 +63,57 @@ def test_camera_events_and_review(monkeypatch):
     assert not [e for e in c.get('/api/events').json() if e['camera_id'] == vid]
 
 
+def upload(c):
+    return c.post('/api/cameras', files={'file': ('clip.mp4', b'not-a-real-video', 'video/mp4')}).json()
+
+
+def test_delete_removes_files_and_keeps_labels_unique(monkeypatch):
+    c = make_client(monkeypatch)
+    a, b = upload(c), upload(c)
+    path = main.video_path(main._row(a['id']))
+    # a half-read download (paused player) must not block the delete
+    stream = main._ranged(path, 'video/mp4', None)
+    assert path.is_file() and stream.status_code == 200
+    assert c.delete(f"/api/cameras/{a['id']}").status_code == 204
+    assert not path.exists()
+    assert a['id'] not in {x['id'] for x in c.get('/api/cameras').json()}
+    assert c.delete(f"/api/cameras/{a['id']}").status_code == 404
+    new = upload(c)
+    assert new['label'] != b['label']
+    for x in (b, new):
+        c.delete(f"/api/cameras/{x['id']}")
+
+
+def test_delete_refused_while_analyzing(monkeypatch):
+    c = make_client(monkeypatch)
+    vid = upload(c)['id']
+    monkeypatch.setitem(main.JOBS, vid, {'running': True, 'stage': 'fire', 'errors': []})
+    assert c.delete(f'/api/cameras/{vid}').status_code == 409
+    assert main.video_path(main._row(vid)).is_file()
+    main.JOBS[vid]['running'] = False
+    assert c.delete(f'/api/cameras/{vid}').status_code == 204
+
+
 def test_bad_upload_rejected(monkeypatch):
     c = make_client(monkeypatch)
     assert c.post('/api/cameras', files={'file': ('a.txt', b'x', 'text/plain')}).status_code == 415
+
+
+def test_run_job_vision_and_audio_together(monkeypatch):
+    c = make_client(monkeypatch)
+    vid = c.post('/api/cameras', files={'file': ('clip.mp4', b'not-a-real-video', 'video/mp4')}).json()['id']
+    frames = [{'t': i * 0.5, 'boxes': [], 'luma': 120, 'sat': 80, 'diff': 4, 'std': 30} for i in range(6)]
+
+    def fake_visual(path, fire, smoke):
+        return {'fire': {'meta': {'fps': 30, 'duration': 3.0}, 'interval': 0.5, 'frames': frames}}, \
+            {'smoke': RuntimeError('no weights')}
+
+    monkeypatch.setattr(main, 'analyze_visual', fake_visual)
+    monkeypatch.setattr(main, 'analyze_video_audio', lambda path, nc: {'has_audio': False, 'rms': 0, 'chunks': []})
+    main.JOBS[vid] = {'running': True, 'stage': 'queued', 'errors': [], 'started': main.now()}
+    main._run_job(vid)
+    raw = main.load_raw(vid)
+    assert raw['meta']['duration'] == 3.0 and len(raw['fire']['frames']) == 6 and raw['audio']['has_audio'] is False
+    assert 'smoke' not in raw
+    job = main.JOBS[vid]
+    assert not job['running'] and len(job['errors']) == 1 and job['errors'][0].startswith('연기 분석 실패')

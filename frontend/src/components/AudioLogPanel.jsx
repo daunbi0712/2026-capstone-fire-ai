@@ -1,5 +1,5 @@
 import React, {useState} from 'react';
-import {clock} from '../lib.js';
+import {clock, stamp} from '../lib.js';
 import {Empty} from './ui.jsx';
 
 function Highlight({text, matches}) {
@@ -40,13 +40,14 @@ export default function AudioLogPanel({logs, keywords, times, onListen}) {
               const now = (times[l.camera_id] ?? -1) >= l.start && (times[l.camera_id] ?? -1) < l.end;
               return (
                 <div key={i} className={`log-row ${now ? 'now' : ''}`}>
-                  <span className="t num">{clock(l.start)}</span>
+                  <span className="t num">{l.live ? stamp(l.at).split(' ')[1] : clock(l.start)}</span>
                   <span className="mut">{l.camera}</span>
                   <span>
                     {l.text ? <Highlight text={l.text} matches={l.matches} /> : <span className="mut">(말소리 없음)</span>}
                     {l.events.map((e, j) => <span key={j} className="ev tag bad" title={`${Math.round(e.score * 100)}%`}>♪ {e.label}</span>)}
                   </span>
-                  <button className="btn sm" onClick={() => onListen(l.camera_id, l.start, l.end)}>다시 듣기</button>
+                  {l.live ? <span className="mut" style={{fontSize: 12}}>실시간</span>
+                    : <button className="btn sm" onClick={() => onListen(l.camera_id, l.start, l.end)}>다시 듣기</button>}
                 </div>
               );
             })}

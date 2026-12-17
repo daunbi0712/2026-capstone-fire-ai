@@ -1,6 +1,8 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {clock, sampleAt, durationOf, LEVEL_KO, PART_KO, PARTS, STAGE_KO, levelRank} from '../lib.js';
 import {Empty} from './ui.jsx';
+import Overlay from './Overlay.jsx';
+import WebcamView from './WebcamView.jsx';
 
 /* ---------- one camera tile with detection overlay ---------- */
 function Tile({cam, state, t, multi, selected, onSelect, onTime, playing, muted, onPlayState, req}) {
@@ -52,21 +54,7 @@ function Tile({cam, state, t, multi, selected, onSelect, onTime, playing, muted,
             onSeeked={e => onTime(cam.id, e.currentTarget.currentTime)}
             onPlay={() => onPlayState(cam.id, true)} onPause={() => onPlayState(cam.id, false)}
             onEnded={() => onPlayState(cam.id, false)} />
-          {cur && <svg className="ov" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-            {cur.smoke.regions.map((r, i) => (
-              <polygon key={'s' + i} points={r.polygon.map(p => `${p.x * 100},${p.y * 100}`).join(' ')}
-                fill="var(--smoke)" fillOpacity={r.pending ? 0.08 : 0.3} stroke="var(--smoke)"
-                strokeWidth="2" strokeDasharray={r.pending ? '6 5' : undefined} vectorEffect="non-scaling-stroke" />
-            ))}
-            {cur.fire.boxes.map((b, i) => (
-              <rect key={'f' + i} x={b.x * 100} y={b.y * 100} width={b.w * 100} height={b.h * 100}
-                fill="none" stroke="var(--fire)" strokeWidth={b.pending ? 1.5 : 3}
-                strokeDasharray={b.pending ? '6 5' : undefined} vectorEffect="non-scaling-stroke" />
-            ))}
-          </svg>}
-          {cur && cur.fire.boxes.filter(b => !b.pending).map((b, i) => (
-            <span key={i} className="chip-ov num" style={{left: `${b.x * 100}%`, top: `${b.y * 100}%`}}>불꽃 {Math.round(b.c * 100)}%</span>
-          ))}
+          <Overlay cur={cur} />
           {alarm && <span className="suspect">화재 의심</span>}
         </div>
       ) : <div className="note">영상 파일에 연결할 수 없습니다.<br />엣지 상태에서 연결을 확인하세요.</div>}
@@ -143,14 +131,14 @@ function Timeline({state, t, settings, events, onSeek}) {
           {[['danger', levels.danger], ['warning', levels.warning], ['caution', levels.caution]].map(([k, v]) => (
             <line key={k} x1={L} x2={w - R} y1={yRisk(v)} y2={yRisk(v)} stroke={col[k]} strokeDasharray="3 4" opacity=".45" />
           ))}
-          <path d={area} fill="#fff" opacity=".05" />
+          <path d={area} fill="var(--text)" opacity=".05" />
           {segs}
           <text x="0" y={top + 10} className="faint" fontSize="11" fill="var(--faint)">위험도</text>
           {PARTS.map((p, i) => <text key={p} x="0" y={top + chartH + 16 + i * 13} fontSize="11" fill="var(--mut)">{PART_KO[p]}</text>)}
           {PARTS.map((p, i) => <line key={p} x1={L} x2={w - R} y1={top + chartH + 12 + i * 13} y2={top + chartH + 12 + i * 13} stroke="var(--line)" />)}
           {lanes}
-          <line x1={x(t)} x2={x(t)} y1="0" y2={H} stroke="#fff" strokeWidth="1.5" />
-          <circle cx={x(t)} cy="3" r="3.5" fill="#fff" />
+          <line x1={x(t)} x2={x(t)} y1="0" y2={H} stroke="var(--text)" strokeWidth="1.5" />
+          <circle cx={x(t)} cy="3" r="3.5" fill="var(--text)" />
         </svg>
       </div>
     </div>
@@ -159,8 +147,14 @@ function Timeline({state, t, settings, events, onSeek}) {
 
 /* ---------- panel ---------- */
 export default function LivePanel({cameras, states, selId, onSelect, layout, setLayout, times, onTime, playing, setPlaying,
-  onPlayState, req, settings, events, onUpload, busy, onAnalyze}) {
+  onPlayState, req, settings, events, onUpload, busy, onAnalyze, onDelete, webcam, setWebcam, onLive}) {
   const [muted, setMuted] = useState(true);
+  const [confirmId, setConfirmId] = useState(null);  // camera waiting for the delete confirmation
+  const [deleting, setDeleting] = useState(false);
+  const remove = async cam => {
+    setDeleting(true);
+    try { await onDelete(cam); } finally { setDeleting(false); setConfirmId(null); }
+  };
   const file = useRef(null);
   const sel = cameras.find(c => c.id === selId);
   const shown = layout === '4' ? cameras.slice(0, 4) : sel ? [sel] : [];
@@ -175,16 +169,20 @@ export default function LivePanel({cameras, states, selId, onSelect, layout, set
       <header>
         <h2>실시간 영상</h2>
         <div className="sp">
-          <div className="seg" role="group" aria-label="화면 분할">
+          {!webcam && <div className="seg" role="group" aria-label="화면 분할">
             <button aria-pressed={layout === '1'} onClick={() => setLayout('1')}>1분할</button>
             <button aria-pressed={layout === '4'} onClick={() => setLayout('4')}>4분할</button>
-          </div>
+          </div>}
+          <button className={`btn sm ${webcam ? 'on' : ''}`} aria-pressed={webcam} onClick={() => setWebcam(!webcam)}>
+            {webcam ? '웹캠 끄기' : '웹캠 켜기'}
+          </button>
           <input ref={file} type="file" hidden accept="video/mp4,video/webm,video/ogg"
-            onChange={e => { const f = e.target.files[0]; if (f) onUpload(f); e.target.value = ''; }} />
+            onChange={e => { const f = e.target.files[0]; if (f) { setWebcam(false); onUpload(f); } e.target.value = ''; }} />
           <button className="btn sm primary" disabled={busy} onClick={() => file.current.click()}>영상 추가</button>
         </div>
       </header>
 
+      {webcam ? <WebcamView onLive={onLive} /> : <>
       {cameras.length > 0 && (
         <div className="cam-tabs" role="group" aria-label="카메라 선택">
           {cameras.map(c => {
@@ -206,8 +204,12 @@ export default function LivePanel({cameras, states, selId, onSelect, layout, set
 
       {cameras.length === 0 ? (
         <Empty title="연결된 카메라가 없습니다">
-          <p style={{margin: '4px 0 14px'}}>CCTV 영상(MP4·WebM·Ogg)을 추가하면 불꽃·연기·음향을 자동으로 분석합니다.</p>
-          <button className="btn primary" onClick={() => file.current.click()}>영상 추가</button>
+          <p style={{margin: '4px 0 14px'}}>CCTV 영상(MP4·WebM·Ogg)을 추가하면 불꽃·연기·음향을 자동으로 분석합니다.<br />
+            웹캠을 켜면 카메라 화면을 실시간으로 분석합니다.</p>
+          <span style={{display: 'inline-flex', gap: 8}}>
+            <button className="btn primary" onClick={() => file.current.click()}>영상 추가</button>
+            <button className="btn" onClick={() => setWebcam(true)}>웹캠 켜기</button>
+          </span>
         </Empty>
       ) : (
         <>
@@ -225,14 +227,26 @@ export default function LivePanel({cameras, states, selId, onSelect, layout, set
             {sel && !sel.job.running && sel.job.errors.length > 0 && <span className="tag bad" title={sel.job.errors.join('\n')}>분석 오류 {sel.job.errors.length}건</span>}
             <span className="sp">
               {sel && <button className="btn sm" disabled={sel.job.running} onClick={() => onAnalyze(sel.id)}>다시 분석</button>}
+              {sel && <button className="btn sm bad" disabled={sel.job.running || confirmId === sel.id}
+                title={sel.job.running ? '분석이 끝난 뒤 삭제할 수 있습니다' : `${sel.name} 삭제`}
+                onClick={() => setConfirmId(sel.id)}>영상 삭제</button>}
             </span>
           </div>
+          {sel && confirmId === sel.id && !sel.job.running && (
+            <div className="confirm" role="alertdialog" aria-label="영상 삭제 확인">
+              <span><b>{sel.label}</b> ({sel.name}) 영상을 삭제할까요?
+                이 영상의 분석 결과와 이벤트 {events.filter(e => e.camera_id === sel.id).length}건도 지워지며 되돌릴 수 없습니다.</span>
+              <button className="btn sm bad on" disabled={deleting} onClick={() => remove(sel)}>{deleting ? '삭제 중…' : '삭제'}</button>
+              <button className="btn sm" disabled={deleting} onClick={() => setConfirmId(null)}>취소</button>
+            </div>
+          )}
           {selState && layout === '1'
             ? <Timeline state={selState} t={times[sel.id] || 0} settings={settings}
                 events={events.filter(e => e.camera_id === sel.id)} onSeek={doSeek} />
             : <div style={{height: 12}} />}
         </>
       )}
+      </>}
     </section>
   );
 }

@@ -34,16 +34,16 @@ export default function EventLogPanel({events, onReview, onClip}) {
                     <b>{e.parts.map(p => PART_KO[p]).join(' + ')}</b>
                     {e.status !== 'unconfirmed' && <span className={`tag ${e.status === 'confirmed' ? 'ok' : ''}`}>{STATUS_KO[e.status]}</span>}
                   </div>
-                  <div className="m num">{e.camera} · 영상 {clock(e.start)}–{clock(e.end)}</div>
+                  <div className="m num">{e.live ? `${e.camera} · 실시간 ${clock(e.end - e.start)} 지속` : `${e.camera} · 영상 ${clock(e.start)}–${clock(e.end)}`}</div>
                   <div className="m num">위험도 {Math.round(e.risk)} · {stamp(e.created_at)} 기록</div>
                 </div>
                 <div className="acts">
-                  <button className="btn sm" onClick={() => onClip(e)}>클립 재생</button>
+                  {e.clip && <button className="btn sm" onClick={() => onClip(e)}>클립 재생</button>}
                   <button className={`btn sm good ${e.status === 'confirmed' ? 'on' : ''}`}
                     onClick={() => onReview(e, e.status === 'confirmed' ? 'unconfirmed' : 'confirmed')}>확인</button>
                   <button className={`btn sm bad ${e.status === 'false_positive' ? 'on' : ''}`}
                     onClick={() => onReview(e, e.status === 'false_positive' ? 'unconfirmed' : 'false_positive')}>오탐</button>
-                  <span className="sp">{e.retrain ? '재학습 데이터로 저장됨' : `클립 ${clock(e.clip.end - e.clip.start)}`}</span>
+                  <span className="sp">{e.retrain ? '재학습 데이터로 저장됨' : e.clip ? `클립 ${clock(e.clip.end - e.clip.start)}` : '웹캠 (클립 없음)'}</span>
                 </div>
               </article>
             ))}

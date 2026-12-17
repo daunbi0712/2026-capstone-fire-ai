@@ -2,22 +2,27 @@
 import asyncio
 import json
 import os
+import re
 import sqlite3
 import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 import fusion
-from audio_model import analyze_video_audio, detector
-from fire_model import fire_detector
-from smoke_model import smoke_detector
+from audio_model import analyze_chunk, analyze_video_audio, detector
+from fire_model import fire_detector, fire_live
+from smoke_model import smoke_detector, smoke_live
+from video_analysis import analyze_visual
 
 ROOT = Path(os.getenv('FIRE_DATA_DIR', Path(__file__).parent / 'data'))
 ROOT.mkdir(parents=True, exist_ok=True)
@@ -28,6 +33,8 @@ for d in (VIDEOS, SNAPS, RETRAIN / 'images', RETRAIN / 'labels'):
     d.mkdir(parents=True, exist_ok=True)
 DB = ROOT / 'app.db'
 CLIP_PAD = 10.0  # seconds kept before / after an alarm
+WEBCAM_ID = 'webcam'  # events.video_id for alarms raised by the live webcam
+WEBCAM_LABEL = '웹캠'
 
 DEFAULT_KEYWORDS = [
     ('불이야', 'warning', 'fire', ['부리야', '불이에']), ('불났어', 'warning', 'fire', ['불나써']),
@@ -220,7 +227,6 @@ def make_snapshot(vid, path, ep):
     """Save the frame at the peak of an alarm with the detections drawn on it."""
     try:
         import cv2
-        import numpy as np
         cap = cv2.VideoCapture(str(path))
         try:
             cap.set(cv2.CAP_PROP_POS_MSEC, ep['peak_t'] * 1000)
@@ -229,8 +235,18 @@ def make_snapshot(vid, path, ep):
             cap.release()
         if not ok:
             return None
+        return draw_snapshot(vid, frame, ep['peak'])
+    except Exception:
+        return None
+
+
+def draw_snapshot(vid, frame, peak, name=None):
+    """Draw a timeline sample's boxes/regions on a BGR frame and save it as a JPEG snapshot."""
+    try:
+        import cv2
+        import numpy as np
+        frame = frame.copy()
         h, w = frame.shape[:2]
-        peak = ep['peak']
         for r in peak['smoke']['regions']:
             pts = np.array([[p['x'] * w, p['y'] * h] for p in r['polygon']], dtype=np.int32)
             cv2.polylines(frame, [pts], True, (60, 140, 255), max(2, w // 400))
@@ -240,7 +256,7 @@ def make_snapshot(vid, path, ep):
             cv2.rectangle(frame, (x1, y1), (x2, y2), (45, 45, 235), max(2, w // 300))
         if w > 640:
             frame = cv2.resize(frame, (640, int(h * 640 / w)))
-        name = f'{vid}_{uuid.uuid4().hex[:8]}.jpg'
+        name = name or f'{vid}_{uuid.uuid4().hex[:8]}.jpg'
         cv2.imwrite(str(SNAPS / name), frame, [cv2.IMWRITE_JPEG_QUALITY, 82])
         return name
     except Exception:
@@ -258,6 +274,8 @@ def refuse(vid):
     built = fusion.build_timeline(raw, get_settings(), get_keywords(), vid)
     episodes = fusion.build_episodes(built['timeline'], built['interval'])
     with EVENT_LOCK:
+        if not query('SELECT 1 FROM videos WHERE id=?', (vid,)):  # deleted while we were computing
+            return
         old = query('SELECT * FROM events WHERE video_id=?', (vid,))
         reviewed = [e for e in old if e['status'] != 'unconfirmed']
         for e in old:
@@ -306,19 +324,34 @@ def _run_job(vid):
         path = video_path(rows[0])
         settings = get_settings()
         raw = dict(load_raw(vid))
-        steps = [('fire', '불꽃', lambda: fire_detector.analyze(path)),
-                 ('smoke', '연기', lambda: smoke_detector.analyze(path)),
-                 ('audio', '음향', lambda: analyze_video_audio(path, settings['audio']['noise_comp']))]
-        for key, label, fn in steps:
-            job['stage'] = key
+
+        def fail(key, e):  # keep going: one failing model must not hide the others
+            job['errors'].append(f'{fusion.PART_KO[key]} 분석 실패: {type(e).__name__}: {str(e)[:160]}')
+
+        # Audio (Whisper) runs in its own thread while flame + smoke share one decoding pass.
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix='audio') as pool:
+            audio_job = pool.submit(analyze_video_audio, path, settings['audio']['noise_comp'])
+            job['stage'] = 'vision'
             broadcast({'type': 'refresh'})
             try:
-                res = fn()
-                if key == 'fire':
-                    raw['meta'] = res.pop('meta')
-                raw[key] = res
-            except Exception as e:  # keep going: one failing model must not hide the others
-                job['errors'].append(f'{label} 분석 실패: {type(e).__name__}: {str(e)[:160]}')
+                found, errors = analyze_visual(path, fire_detector, smoke_detector)
+            except Exception as e:
+                found, errors = {}, {'fire': e, 'smoke': e}
+            for key in ('fire', 'smoke'):
+                if key in found:
+                    if key == 'fire':
+                        raw['meta'] = found[key].pop('meta')
+                    raw[key] = found[key]
+                elif key in errors:
+                    fail(key, errors[key])
+            save_raw(vid, raw)
+            if not audio_job.done():
+                job['stage'] = 'audio'
+                broadcast({'type': 'refresh'})
+            try:
+                raw['audio'] = audio_job.result()
+            except Exception as e:
+                fail('audio', e)
             save_raw(vid, raw)
         if not raw.get('meta'):
             raw['meta'] = probe_meta(path)
@@ -384,6 +417,12 @@ def cameras():
     return [camera_info(r, settings) for r in query('SELECT * FROM videos ORDER BY created_at')]
 
 
+def next_label():
+    """CCTV-NNN after the highest number in use (counting rows would repeat a label after a delete)."""
+    found = (re.fullmatch(r'CCTV-(\d+)', r['label'] or '') for r in query('SELECT label FROM videos'))
+    return f'CCTV-{max((int(m.group(1)) for m in found if m), default=0) + 1:03d}'
+
+
 @app.post('/api/cameras', status_code=201)
 async def camera_add(file: UploadFile = File(...)):
     ext = {'video/mp4': '.mp4', 'video/webm': '.webm', 'video/ogg': '.ogv'}.get(file.content_type)
@@ -401,10 +440,9 @@ async def camera_add(file: UploadFile = File(...)):
                 out.write(chunk)
         if size == 0:
             raise HTTPException(400, '빈 파일')
-        n = query('SELECT COUNT(*) AS n FROM videos')[0]['n'] + 1
         execute('INSERT INTO videos(id,name,filename,mime,created_at,label) VALUES(?,?,?,?,?,?)',
                 (ident, Path(file.filename or 'video').name[:200], dest.name, file.content_type, now(),
-                 f'CCTV-{n:03d}'))
+                 next_label()))
     except Exception:
         dest.unlink(missing_ok=True)
         raise
@@ -433,18 +471,33 @@ def camera_rename(ident: str, body: CameraPatch):
     return camera_info(_row(ident))
 
 
+def _remove_video_file(path):
+    """Delete an uploaded video. Windows refuses while a reader still has it open, so retry briefly."""
+    for attempt in range(10):
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except PermissionError:
+            time.sleep(0.2)
+    raise HTTPException(409, '영상 파일이 사용 중입니다. 잠시 후 다시 삭제해 주세요')
+
+
 @app.delete('/api/cameras/{ident}', status_code=204)
 def camera_delete(ident: str):
-    row = _row(ident)
-    with EVENT_LOCK:
-        for e in query('SELECT snapshot FROM events WHERE video_id=?', (ident,)):
-            if e['snapshot']:
-                (SNAPS / e['snapshot']).unlink(missing_ok=True)
-        execute('DELETE FROM events WHERE video_id=?', (ident,))
-    execute('DELETE FROM raw_results WHERE video_id=?', (ident,))
-    execute('DELETE FROM videos WHERE id=?', (ident,))
-    RAW_CACHE.pop(ident, None)
-    video_path(row).unlink(missing_ok=True)
+    with JOB_LOCK:  # no analysis can start while the camera is being removed
+        row = _row(ident)
+        if JOBS.get(ident, {}).get('running'):
+            raise HTTPException(409, '분석 중인 영상은 분석이 끝난 뒤 삭제할 수 있습니다')
+        _remove_video_file(video_path(row))  # first: if this fails nothing else is lost
+        with EVENT_LOCK:
+            for e in query('SELECT snapshot FROM events WHERE video_id=?', (ident,)):
+                if e['snapshot']:
+                    (SNAPS / e['snapshot']).unlink(missing_ok=True)
+            execute('DELETE FROM events WHERE video_id=?', (ident,))
+            execute('DELETE FROM videos WHERE id=?', (ident,))
+        execute('DELETE FROM raw_results WHERE video_id=?', (ident,))
+        RAW_CACHE.pop(ident, None)
+        JOBS.pop(ident, None)
     s = get_settings()
     s['roi'].pop(ident, None)
     s['plan'].pop(ident, None)
@@ -477,15 +530,20 @@ def _ranged(path: Path, mime: str, header: str | None):
             raise HTTPException(416, '잘못된 Range')
 
     def body():
-        with path.open('rb') as f:
-            f.seek(start)
-            left = end - start + 1
-            while left > 0:
-                chunk = f.read(min(1024 * 1024, left))
-                if not chunk:
-                    break
-                left -= len(chunk)
-                yield chunk
+        # open per chunk: a paused player must not keep the file locked, or it could not be deleted
+        pos, left = start, end - start + 1
+        while left > 0:
+            try:
+                with path.open('rb') as f:
+                    f.seek(pos)
+                    chunk = f.read(min(1024 * 1024, left))
+            except FileNotFoundError:
+                break
+            if not chunk:
+                break
+            pos += len(chunk)
+            left -= len(chunk)
+            yield chunk
 
     headers = {'Accept-Ranges': 'bytes', 'Content-Length': str(end - start + 1)}
     if status == 206:
@@ -531,13 +589,210 @@ def camera_state(ident: str):
             'audio_chunks': built['audio_chunks'], 'meta': raw.get('meta') or {}}
 
 
+# ------------------------------------------------------------ live webcam
+# The browser grabs webcam frames and posts them one at a time (JPEG). Each frame runs through
+# the fire + smoke models; the last LIVE_KEEP samples go through the same fusion rules as uploaded
+# videos (consecutive confirmation, night threshold, ROI 'webcam', weights, levels).
+LIVE = {}
+LIVE_LOCK = threading.Lock()
+LIVE_KEEP = 120          # samples kept per session (~60 s at 2 fps)
+LIVE_MIN_GAP = 0.2       # seconds; keeps timeline keys (t*10) unique if frames arrive too fast
+LIVE_IDLE = 30.0         # seconds without frames before a session is dropped
+LIVE_CLOSE_GAP = 2.0     # seconds of 'normal' that end an alarm episode (same as build_episodes)
+LIVE_MAX_BYTES = 8 * 1024 * 1024
+# Microphone: the browser posts overlapping windows of 16 kHz mono int16 PCM. A window's result is
+# known only after it ends, so it is held for LIVE_AUDIO_HOLD seconds to reach the current frame.
+LIVE_AUDIO_RATE = 16000
+LIVE_AUDIO_MAX_SEC = 15.0
+LIVE_AUDIO_HOLD = 4.0
+LIVE_AUDIO_KEEP = 40     # windows kept per session
+LIVE_AUDIO_LOG = []      # newest last; shown in the audio log panel as '웹캠'
+LIVE_AUDIO_LOG_MAX = 200
+
+
+def _live_close(s):
+    """End the open alarm of a session (if any)."""
+    if s.get('event'):
+        s['event'] = None
+        broadcast({'type': 'refresh'})
+
+
+def _live_sweep():
+    cutoff = time.monotonic() - LIVE_IDLE
+    with LIVE_LOCK:
+        stale = [k for k, s in LIVE.items() if s['touched'] < cutoff]
+        for k in stale:
+            _live_close(LIVE.pop(k))
+
+
+def _live_session(key):
+    with LIVE_LOCK:
+        s = LIVE.get(key)
+        if s is None:
+            s = LIVE[key] = {'start': time.monotonic(), 'fire': [], 'smoke': [], 'prev': None, 'audio': [],
+                             'event': None, 'lock': threading.Lock(), 'alock': threading.Lock(),
+                             'touched': time.monotonic()}
+        s['touched'] = time.monotonic()
+        return s
+
+
+def _live_event(s, frame, cur):
+    """Open / grow / close the event for the current alarm episode."""
+    ev = s['event']
+    alarm = cur['level'] != 'normal'
+    if not alarm:
+        if ev and cur['t'] - ev['last'] > LIVE_CLOSE_GAP:
+            _live_close(s)
+        return
+    if ev and cur['t'] - ev['last'] > LIVE_CLOSE_GAP:
+        _live_close(s)
+        ev = None
+    if ev is None:
+        snap = draw_snapshot(WEBCAM_ID, frame, cur)
+        eid, _ = execute('INSERT INTO events(video_id,kind,level,start_sec,end_sec,peak_sec,peak_risk,snapshot,created_at) '
+                         'VALUES(?,?,?,?,?,?,?,?,?)',
+                         (WEBCAM_ID, ','.join(cur['parts']), cur['level'], cur['t'], cur['t'], cur['t'],
+                          cur['risk'], snap, now()))
+        s['event'] = {'id': eid, 'last': cur['t'], 'peak_risk': cur['risk'], 'level': cur['level'],
+                      'parts': set(cur['parts']), 'snapshot': snap}
+        broadcast({'type': 'refresh'})
+        return
+    ev['last'] = cur['t']
+    changed = False
+    if fusion.LEVELS.index(cur['level']) > fusion.LEVELS.index(ev['level']):
+        ev['level'], changed = cur['level'], True
+    if not set(cur['parts']) <= ev['parts']:
+        ev['parts'] |= set(cur['parts'])
+        changed = True
+    if cur['risk'] > ev['peak_risk']:
+        ev['peak_risk'] = cur['risk']
+        if ev['snapshot']:  # overwrite the same file so the event keeps one picture of its peak
+            draw_snapshot(WEBCAM_ID, frame, cur, ev['snapshot'])
+        execute('UPDATE events SET peak_sec=?,peak_risk=? WHERE id=?', (cur['t'], cur['risk'], ev['id']))
+    parts = [p for p in fusion.PARTS if p in ev['parts']]
+    execute('UPDATE events SET end_sec=?,level=?,kind=? WHERE id=?',
+            (cur['t'], ev['level'], ','.join(parts), ev['id']))
+    if changed:
+        broadcast({'type': 'refresh'})
+
+
+def live_process(key, data):
+    import cv2
+    import numpy as np
+    frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    if frame is None:
+        raise HTTPException(400, '이미지를 읽을 수 없습니다 (JPEG/PNG)')
+    s = _live_session(key)
+    with s['lock']:
+        t = time.monotonic() - s['start']
+        if s['fire']:
+            t = max(t, s['fire'][-1]['t'] + LIVE_MIN_GAP)
+        t = round(t, 2)
+        began = time.perf_counter()
+        s['prev'], fire = fire_live.detect_frame(frame, s['prev'])
+        smoke = smoke_live.detect_frame(frame)
+        ms = round((time.perf_counter() - began) * 1000)
+        s['fire'] = (s['fire'] + [{'t': t, **fire}])[-LIVE_KEEP:]
+        s['smoke'] = (s['smoke'] + [{'t': t, **smoke}])[-LIVE_KEEP:]
+        interval = (s['fire'][-1]['t'] - s['fire'][0]['t']) / (len(s['fire']) - 1) if len(s['fire']) > 1 else 0.5
+        raw = {'fire': {'interval': interval, 'frames': s['fire']}, 'smoke': {'interval': interval, 'frames': s['smoke']},
+               'audio': {'chunks': list(s['audio'])}}
+        built = fusion.build_timeline(raw, get_settings(), get_keywords(), WEBCAM_ID)
+        cur = built['timeline'][-1]
+        _live_event(s, frame, cur)
+        h, w = frame.shape[:2]
+        # Only the newest sample keeps its boxes/polygons; older ones feed the gauge history and spark line.
+        light = [{**x, 'fire': {**x['fire'], 'boxes': []}, 'smoke': {**x['smoke'], 'regions': []}}
+                 for x in built['timeline'][:-1]]
+        return {'t': t, 'interval': built['interval'], 'timeline': light + [cur], 'infer_ms': ms,
+                'size': {'width': w, 'height': h}, 'event_id': s['event']['id'] if s['event'] else None}
+
+
+@app.post('/api/live/frame')
+async def live_frame(request: Request, session: str = 'default'):
+    if not 1 <= len(session) <= 64:
+        raise HTTPException(422, 'session 길이는 1~64자')
+    data = await request.body()
+    if not data:
+        raise HTTPException(400, '빈 이미지')
+    if len(data) > LIVE_MAX_BYTES:
+        raise HTTPException(413, '이미지가 너무 큽니다')
+    _live_sweep()
+    try:
+        return await run_in_threadpool(live_process, session, data)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(503, f'실시간 분석 실패: {type(e).__name__}: {str(e)[:160]}')
+
+
+def live_audio_process(key, data):
+    import numpy as np
+    if len(data) % 2:
+        raise HTTPException(400, '16비트 PCM이 아닙니다')
+    samples = np.frombuffer(data, '<i2').astype(np.float32) / 32768.0
+    if len(samples) < LIVE_AUDIO_RATE // 2:
+        raise HTTPException(400, '0.5초보다 짧은 소리')
+    s = _live_session(key)
+    with s['alock']:  # windows of one session are handled in order
+        end = time.monotonic() - s['start']
+        start = max(0.0, end - len(samples) / LIVE_AUDIO_RATE)
+        settings = get_settings()
+        began = time.perf_counter()
+        if settings['audio']['enabled']:
+            item = analyze_chunk(samples, settings['audio']['noise_comp'], LIVE_AUDIO_RATE)
+        else:
+            item = {'rms': round(float(np.sqrt(np.mean(samples ** 2))), 5), 'transcript': '', 'sound_events': []}
+        ms = round((time.perf_counter() - began) * 1000)
+        # 'end' is pushed past the moment the result arrived so the next video frames carry it
+        chunk = {'start': round(start, 2), 'end': round(time.monotonic() - s['start'] + LIVE_AUDIO_HOLD, 2), **item}
+        s['audio'] = (s['audio'] + [chunk])[-LIVE_AUDIO_KEEP:]
+        thr = settings['audio']['event_threshold']
+        events = [e for e in item['sound_events'] if e.get('score', 0) >= thr]
+        matches = fusion.match_keywords(item['transcript'], get_keywords())
+        if item['transcript'] or events:
+            LIVE_AUDIO_LOG.append({'camera_id': WEBCAM_ID, 'camera': WEBCAM_LABEL, 'live': True, 'at': now(),
+                                   'start': round(start, 2), 'end': round(end, 2), 'text': item['transcript'],
+                                   'events': events, 'matches': matches})
+            del LIVE_AUDIO_LOG[:-LIVE_AUDIO_LOG_MAX]
+            broadcast({'type': 'refresh'})
+        return {'rms': item['rms'], 'text': item['transcript'], 'events': events, 'matches': matches,
+                'infer_ms': ms, 'enabled': settings['audio']['enabled']}
+
+
+@app.post('/api/live/audio')
+async def live_audio(request: Request, session: str = 'default'):
+    if not 1 <= len(session) <= 64:
+        raise HTTPException(422, 'session 길이는 1~64자')
+    data = await request.body()
+    if not data:
+        raise HTTPException(400, '빈 소리')
+    if len(data) > LIVE_AUDIO_MAX_SEC * LIVE_AUDIO_RATE * 2:
+        raise HTTPException(413, f'소리 조각은 {LIVE_AUDIO_MAX_SEC:.0f}초 이하로 보내 주세요')
+    try:
+        return await run_in_threadpool(live_audio_process, session, data)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(503, f'음향 분석 실패: {type(e).__name__}: {str(e)[:160]}')
+
+
+@app.post('/api/live/stop', status_code=204)
+def live_stop(session: str = 'default'):
+    with LIVE_LOCK:
+        s = LIVE.pop(session, None)
+    if s:
+        with s['lock']:
+            _live_close(s)
+
+
 # ------------------------------------------------------------ audio log
 @app.get('/api/audio-logs')
 def audio_logs():
     settings = get_settings()
     keywords = get_keywords()
     thr = settings['audio']['event_threshold']
-    out = []
+    out = list(reversed(LIVE_AUDIO_LOG))  # webcam microphone, newest first
     for r in query('SELECT id,label,name FROM videos ORDER BY created_at'):
         for ch in (load_raw(r['id']).get('audio') or {}).get('chunks', []):
             events = [e for e in ch.get('sound_events', []) if e.get('score', 0) >= thr]
@@ -551,16 +806,18 @@ def audio_logs():
 
 # ------------------------------------------------------------ events
 def event_row(e):
-    cam = query('SELECT label,name FROM videos WHERE id=?', (e['video_id'],))
-    meta = (load_raw(e['video_id']).get('meta') or {})
+    live = e['video_id'] == WEBCAM_ID
+    cam = [] if live else query('SELECT label,name FROM videos WHERE id=?', (e['video_id'],))
+    meta = {} if live else (load_raw(e['video_id']).get('meta') or {})
     duration = meta.get('duration') or e['end_sec'] + CLIP_PAD
-    return {'id': e['id'], 'camera_id': e['video_id'],
-            'camera': (cam[0].get('label') or cam[0]['name']) if cam else '(삭제된 카메라)',
+    return {'id': e['id'], 'camera_id': e['video_id'], 'live': live,
+            'camera': WEBCAM_LABEL if live else (cam[0].get('label') or cam[0]['name']) if cam else '(삭제된 카메라)',
             'parts': [p for p in e['kind'].split(',') if p], 'level': e['level'],
             'start': e['start_sec'], 'end': e['end_sec'], 'peak': e['peak_sec'], 'risk': e['peak_risk'],
             'status': e['status'], 'retrain': bool(e['retrain']), 'created_at': e['created_at'],
             'snapshot_url': f"/api/events/{e['id']}/snapshot" if e['snapshot'] else None,
-            'clip': {'start': max(0.0, e['start_sec'] - CLIP_PAD), 'end': min(duration, e['end_sec'] + CLIP_PAD)}}
+            'clip': None if live else
+            {'start': max(0.0, e['start_sec'] - CLIP_PAD), 'end': min(duration, e['end_sec'] + CLIP_PAD)}}
 
 
 @app.get('/api/events')

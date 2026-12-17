@@ -4,7 +4,7 @@ export const PART_KO = {fire: '불꽃', smoke: '연기', audio: '음향'};
 export const PARTS = ['fire', 'smoke', 'audio'];
 export const ISSUE_KO = {disconnected: '연결 끊김', frozen: '영상 멈춤', blocked: '화면 가림', no_audio: '마이크 무음'};
 export const STATUS_KO = {unconfirmed: '미확인', confirmed: '확인됨', false_positive: '오탐'};
-export const STAGE_KO = {queued: '대기 중', fire: '불꽃 분석 중', smoke: '연기 분석 중', audio: '음향 분석 중', fusion: '위험도 계산 중'};
+export const STAGE_KO = {queued: '대기 중', vision: '불꽃·연기 분석 중', fire: '불꽃 분석 중', smoke: '연기 분석 중', audio: '음향 분석 중', fusion: '위험도 계산 중'};
 
 export const levelRank = l => Math.max(0, LEVELS.indexOf(l));
 export const maxLevel = list => list.reduce((a, b) => (levelRank(b) > levelRank(a) ? b : a), 'normal');

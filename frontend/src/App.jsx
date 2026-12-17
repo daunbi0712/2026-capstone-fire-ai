@@ -10,6 +10,8 @@ import EventLogPanel from './components/EventLogPanel.jsx';
 import KeywordsTab from './components/KeywordsTab.jsx';
 import SettingsTab from './components/SettingsTab.jsx';
 
+const WEBCAM_CAM = {id: 'webcam', label: '웹캠 실시간'};
+
 export default function App() {
   const [tab, setTab] = useState('wall');
   const [cameras, setCameras] = useState([]);
@@ -26,6 +28,9 @@ export default function App() {
   const [req, setReq] = useState(null);
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState(null);
+  const [webcam, setWebcamOn] = useState(false);
+  const [live, setLive] = useState(null);  // webcam dashboard state: {timeline, interval, meta, t}
+  const setWebcam = useCallback(on => { setWebcamOn(on); if (!on) setLive(null); }, []);
   const nonce = useRef(0);
 
   const notify = useCallback((msg, err = false) => {
@@ -66,8 +71,9 @@ export default function App() {
 
   const visible = layout === '4' ? cameras.slice(0, 4) : cameras.filter(c => c.id === selId);
   const nowOf = c => (states[c.id] ? sampleAt(states[c.id], times[c.id] || 0) : null);
-  const level = maxLevel(visible.map(c => (nowOf(c) || {level: 'normal'}).level));
-  const risk = Math.max(0, ...visible.map(c => (nowOf(c) || {risk: 0}).risk));
+  const liveNow = live && live.timeline.length ? live.timeline[live.timeline.length - 1] : null;
+  const level = webcam ? (liveNow ? liveNow.level : 'normal') : maxLevel(visible.map(c => (nowOf(c) || {level: 'normal'}).level));
+  const risk = webcam ? (liveNow ? liveNow.risk : 0) : Math.max(0, ...visible.map(c => (nowOf(c) || {risk: 0}).risk));
   const unconfirmed = events.filter(e => e.status === 'unconfirmed').length;
   const online = cameras.filter(c => c.online).length;
   const sel = cameras.find(c => c.id === selId);
@@ -86,7 +92,18 @@ export default function App() {
   const analyze = async id => {
     try { await api(`/cameras/${id}/analyze`, {method: 'POST'}); await loadAll(); } catch (e) { notify(e.message, true); }
   };
+  const remove = async cam => {
+    try {
+      await api(`/cameras/${cam.id}`, {method: 'DELETE'});
+      setPlaying(false);
+      setReq(r => (r && r.id === cam.id ? null : r));
+      setTimes(p => { const {[cam.id]: _, ...rest} = p; return rest; });
+      await loadAll();
+      notify(`${cam.label} 영상을 삭제했습니다`);
+    } catch (e) { notify(e.message, true); }
+  };
   const playRange = (id, start, end) => {
+    setWebcam(false);
     setLayout('1'); setSelId(id); setPlaying(true);
     setReq({id, start, end, nonce: ++nonce.current});
   };
@@ -109,10 +126,13 @@ export default function App() {
       <TopBar tab={view} setTab={setTab} level={level} risk={risk} unconfirmed={unconfirmed} online={online} total={cameras.length} />
       {tab === 'wall' && (
         <main className="wall">
-          <DetectionPanel cam={sel} state={sel && states[sel.id]} t={selTime} settings={settings} />
+          {webcam
+            ? <DetectionPanel cam={WEBCAM_CAM} state={live} t={live ? live.t : 0} settings={settings} />
+            : <DetectionPanel cam={sel} state={sel && states[sel.id]} t={selTime} settings={settings} />}
           <LivePanel cameras={cameras} states={states} selId={selId} onSelect={select} layout={layout} setLayout={setLayout}
             times={times} onTime={onTime} playing={playing} setPlaying={setPlaying} onPlayState={onPlayState} req={req}
-            settings={settings} events={events} onUpload={upload} busy={busy} onAnalyze={analyze} />
+            settings={settings} events={events} onUpload={upload} busy={busy} onAnalyze={analyze} onDelete={remove}
+            webcam={webcam} setWebcam={setWebcam} onLive={setLive} />
           <EdgePanel cameras={cameras} system={system} selId={selId} onSelect={select} onPlace={place} />
           <AudioLogPanel logs={logs} keywords={keywords} times={times} onListen={(id, s, e) => playRange(id, s, e)} />
           <EventLogPanel events={events} onReview={review} onClip={ev => playRange(ev.camera_id, ev.clip.start, ev.clip.end)} />

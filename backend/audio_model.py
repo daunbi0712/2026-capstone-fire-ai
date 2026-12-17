@@ -88,6 +88,24 @@ def extract_audio(path):
     return data[:16000 * 900]
 
 
+SILENCE_RMS = 0.002
+
+
+def analyze_chunk(part, noise_comp=True, rate=16000):
+    """One window of 16 kHz mono float32 -> {rms, transcript, sound_events}. Silent windows skip the models."""
+    rms = float(np.sqrt(np.mean(part ** 2))) if len(part) else 0.0
+    item = {'rms': round(rms, 5), 'transcript': '', 'sound_events': []}
+    if rms >= SILENCE_RMS and len(part) >= rate // 2:
+        work = part
+        if noise_comp and rms > 1e-4:
+            # background-noise compensation: bring quiet or loud clips to a common level
+            work = np.clip(part * min(20.0, 0.05 / rms), -1.0, 1.0)
+        out = detector.analyze(work, rate)
+        item['transcript'] = out['transcript']
+        item['sound_events'] = out['sound_events']
+    return item
+
+
 def analyze_video_audio(path, noise_comp=True, chunk_seconds=8):
     """Speech/keyword pass over a video's audio track in fixed windows."""
     samples = extract_audio(path)
@@ -97,18 +115,8 @@ def analyze_video_audio(path, noise_comp=True, chunk_seconds=8):
     chunks = []
     for start in range(0, len(samples), size):
         part = samples[start:start + size]
-        rms = float(np.sqrt(np.mean(part ** 2))) if len(part) else 0.0
-        item = {'start': start / rate, 'end': min(len(samples), start + size) / rate, 'rms': round(rms, 5),
-                'transcript': '', 'sound_events': []}
-        if rms >= 0.002 and len(part) >= rate // 2:
-            work = part
-            if noise_comp and rms > 1e-4:
-                # background-noise compensation: bring quiet or loud clips to a common level
-                work = np.clip(part * min(20.0, 0.05 / rms), -1.0, 1.0)
-            out = detector.analyze(work, rate)
-            item['transcript'] = out['transcript']
-            item['sound_events'] = out['sound_events']
-        chunks.append(item)
+        chunks.append({'start': start / rate, 'end': min(len(samples), start + size) / rate,
+                       **analyze_chunk(part, noise_comp, rate)})
     return {'has_audio': True, 'rms': round(float(np.sqrt(np.mean(samples ** 2))), 5),
             'chunk_seconds': chunk_seconds, 'chunks': chunks}
 

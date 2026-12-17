@@ -43,18 +43,45 @@ class FireDetector:
     def status(self):
         return {'loaded': self.model is not None, 'weights_available': self.weights.is_file()}
 
+    def _ensure(self):
+        """Load the weights once (call with self.lock held) and return the fire class ids."""
+        from ultralytics import YOLO
+        if self.model is None:
+            if not self.weights.is_file():
+                raise RuntimeError('불꽃 가중치 파일이 없습니다: FIRE_FIRE_WEIGHTS 확인')
+            self.model = YOLO(str(self.weights))
+        ids = [i for i, name in self.model.names.items() if str(name).lower() == 'fire']
+        if not ids:
+            raise RuntimeError('모델에 fire 클래스가 없습니다')
+        return ids
+
+    def _boxes(self, frame, ids):
+        h, w = frame.shape[:2]
+        result = self.model.predict(frame, conf=RAW_CONF_FLOOR, imgsz=640, device='cpu',
+                                    verbose=False, classes=ids)[0]
+        boxes = []
+        if result.boxes is not None:
+            for conf, xyxy in zip(result.boxes.conf.cpu().numpy(), result.boxes.xyxy.cpu().numpy()):
+                x1, y1, x2, y2 = [float(v) for v in xyxy]
+                x1, x2 = float(np.clip(x1 / w, 0, 1)), float(np.clip(x2 / w, 0, 1))
+                y1, y2 = float(np.clip(y1 / h, 0, 1)), float(np.clip(y2 / h, 0, 1))
+                if x2 > x1 and y2 > y1:
+                    boxes.append({'c': round(float(conf), 4), 'x': round(x1, 4), 'y': round(y1, 4),
+                                  'w': round(x2 - x1, 4), 'h': round(y2 - y1, 4)})
+        return boxes
+
+    def detect_frame(self, frame, prev_gray=None):
+        """One BGR frame (webcam) -> (gray for the next motion diff, {boxes, luma, sat, diff, std})."""
+        with self.lock:
+            ids = self._ensure()
+            gray, stats = frame_stats(frame, prev_gray)
+            return gray, {'boxes': self._boxes(frame, ids), **stats}
+
     def analyze(self, path):
         import cv2
-        from ultralytics import YOLO
 
         with self.lock:
-            if self.model is None:
-                if not self.weights.is_file():
-                    raise RuntimeError('불꽃 가중치 파일이 없습니다: FIRE_FIRE_WEIGHTS 확인')
-                self.model = YOLO(str(self.weights))
-            ids = [i for i, name in self.model.names.items() if str(name).lower() == 'fire']
-            if not ids:
-                raise RuntimeError('모델에 fire 클래스가 없습니다')
+            ids = self._ensure()
             cap = cv2.VideoCapture(str(path))
             frames, prev = [], None
             try:
@@ -75,19 +102,8 @@ class FireDetector:
                     ok, frame = cap.retrieve()
                     if not ok:
                         raise ValueError('영상 프레임을 읽을 수 없습니다')
-                    h, w = frame.shape[:2]
                     prev, stats = frame_stats(frame, prev)
-                    result = self.model.predict(frame, conf=RAW_CONF_FLOOR, imgsz=640, device='cpu',
-                                                verbose=False, classes=ids)[0]
-                    boxes = []
-                    if result.boxes is not None:
-                        for conf, xyxy in zip(result.boxes.conf.cpu().numpy(), result.boxes.xyxy.cpu().numpy()):
-                            x1, y1, x2, y2 = [float(v) for v in xyxy]
-                            x1, x2 = float(np.clip(x1 / w, 0, 1)), float(np.clip(x2 / w, 0, 1))
-                            y1, y2 = float(np.clip(y1 / h, 0, 1)), float(np.clip(y2 / h, 0, 1))
-                            if x2 > x1 and y2 > y1:
-                                boxes.append({'c': round(float(conf), 4), 'x': round(x1, 4), 'y': round(y1, 4),
-                                              'w': round(x2 - x1, 4), 'h': round(y2 - y1, 4)})
+                    boxes = self._boxes(frame, ids)
                     frames.append({'t': round(index / fps, 3), 'boxes': boxes, **stats})
                     index += 1
             finally:
@@ -98,3 +114,5 @@ class FireDetector:
 
 
 fire_detector = FireDetector()
+# Separate instance for the webcam so a long video analysis does not block live frames.
+fire_live = FireDetector()
